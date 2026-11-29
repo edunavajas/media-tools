@@ -102,7 +102,7 @@ def fetch_subtitles(
         "no_warnings": True,
         "quiet": True,
     }
-    ydl_opts.update(config.ytdlp_options())
+    ydl_opts.update(config.ytdlp_options(url))
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:

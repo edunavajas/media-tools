@@ -5,6 +5,7 @@ vars without reloading modules.
 """
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any
 
 from dotenv import load_dotenv
@@ -61,11 +62,37 @@ def ytdlp_js_runtime() -> str:
     return os.environ.get("YTDLP_JS_RUNTIME", "deno")
 
 
-def ytdlp_options() -> dict[str, Any]:
+def ytdlp_proxy_domains() -> list[str]:
+    """Domains routed through YTDLP_PROXY; empty means every URL."""
+    raw = os.environ.get("YTDLP_PROXY_DOMAINS", "")
+    return [d.strip().lower().lstrip(".") for d in raw.split(",") if d.strip()]
+
+
+def ytdlp_proxy_for(url: str | None) -> str | None:
+    """Proxy to use for a source URL.
+
+    YTDLP_PROXY alone keeps the legacy behaviour (all traffic). With
+    YTDLP_PROXY_DOMAINS only URLs whose host is (a subdomain of) a listed
+    domain use it; the proxy then applies to the whole yt-dlp invocation, so
+    the CDN downloads of that source go through it too.
+    """
+    proxy = os.environ.get("YTDLP_PROXY") or None
+    if not proxy:
+        return None
+    domains = ytdlp_proxy_domains()
+    if not domains:
+        return proxy
+    host = (urlsplit(url or "").hostname or "").lower().rstrip(".")
+    if any(host == d or host.endswith(f".{d}") for d in domains):
+        return proxy
+    return None
+
+
+def ytdlp_options(url: str | None = None) -> dict[str, Any]:
     """Return yt-dlp Python API options from the environment."""
     options: dict[str, Any] = {"js_runtimes": {ytdlp_js_runtime(): {}}}
     cookies_file = os.environ.get("YTDLP_COOKIES_FILE")
-    proxy = os.environ.get("YTDLP_PROXY")
+    proxy = ytdlp_proxy_for(url)
     if cookies_file:
         options["cookiefile"] = cookies_file
     if proxy:
@@ -73,11 +100,11 @@ def ytdlp_options() -> dict[str, Any]:
     return options
 
 
-def ytdlp_cli_args() -> list[str]:
+def ytdlp_cli_args(url: str | None = None) -> list[str]:
     """Return yt-dlp CLI arguments without exposing secret values."""
     args: list[str] = ["--js-runtimes", ytdlp_js_runtime()]
     cookies_file = os.environ.get("YTDLP_COOKIES_FILE")
-    proxy = os.environ.get("YTDLP_PROXY")
+    proxy = ytdlp_proxy_for(url)
     if cookies_file:
         args.extend(["--cookies", cookies_file])
     if proxy:

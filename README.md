@@ -90,6 +90,7 @@ Ver `.env.example`. Lo importante:
 | `YTDLP_AUTOUPDATE` | `1` actualiza `yt-dlp` al arrancar (YouTube cambia a menudo). |
 | `YTDLP_COOKIES_FILE` | Cookies de una sesión de YouTube. **Recomendado**: sin ellas, desde IPs de datacenter YouTube responde "Sign in to confirm you're not a bot". |
 | `YTDLP_PROXY` | Proxy opcional para `yt-dlp`. |
+| `YTDLP_PROXY_DOMAINS` | Lista separada por comas (ej. `instagram.com,cdninstagram.com`): con `YTDLP_PROXY`, solo las URLs de esos dominios salen por el proxy (toda la invocación de yt-dlp, CDN incluida). Vacío = todo el tráfico. |
 | `YTDLP_JS_RUNTIME` | Runtime JS para resolver los retos de YouTube (`deno` viene en la imagen). |
 | `WORKER_MODE` | `sync` ejecuta los jobs en línea (solo tests). |
 

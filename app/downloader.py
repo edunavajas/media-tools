@@ -333,7 +333,7 @@ def download_video(
         ydl_opts["download_ranges"] = _download_ranges(
             start_seconds, end_seconds
         )
-    ydl_opts.update(config.ytdlp_options())
+    ydl_opts.update(config.ytdlp_options(url))
 
     info = _extract_with_fallbacks(url, ydl_opts)
 
@@ -381,7 +381,7 @@ def probe_video(url: str) -> dict[str, Any]:
         "noplaylist": True,
         "no_warnings": True,
     }
-    ydl_opts.update(config.ytdlp_options())
+    ydl_opts.update(config.ytdlp_options(url))
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
