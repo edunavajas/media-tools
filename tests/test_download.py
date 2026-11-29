@@ -319,18 +319,131 @@ def test_other_download_errors_do_not_retry(monkeypatch, tmp_path):
     assert calls == [downloader.DOWNLOAD_FORMAT]
 
 
-def test_non_h264_output_fails_loudly(monkeypatch, tmp_path):
-    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+def _codec_runner(codecs, ffmpeg_rc=0):
+    """subprocess.run fake: ffprobe pops codecs in order, ffmpeg records."""
+    calls = []
 
     def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(
-            cmd, 0, stdout="av1,yuv420p\n", stderr=""
-        )
+        calls.append(cmd[0])
+        if cmd[0] == "ffprobe":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=codecs.pop(0) + "\n", stderr=""
+            )
+        if ffmpeg_rc == 0:
+            Path(cmd[-1]).write_bytes(FAKE_FILE_BYTES)
+        return subprocess.CompletedProcess(cmd, ffmpeg_rc, stdout="", stderr="boom")
 
+    return fake_run, calls
+
+
+def test_non_h264_output_is_transcoded(monkeypatch, tmp_path):
+    # Regression: prod 2026-11-27 every Instagram post failed with
+    # "unsupported video codec 'vp9'" because the fallback format picked VP9.
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    fake_run, calls = _codec_runner(["vp9", "h264"])
+    monkeypatch.setattr(downloader.subprocess, "run", fake_run)
+
+    path, _ = downloader.download_video("https://example.com/watch?v=abc123", tmp_path)
+
+    assert calls == ["ffprobe", "ffmpeg", "ffprobe"]
+    assert path.suffix == ".mp4" and path.exists()
+    assert not list(tmp_path.glob("*.h264tmp.mp4"))
+
+
+def test_transcode_failure_fails_loudly(monkeypatch, tmp_path):
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    fake_run, _ = _codec_runner(["av1"], ffmpeg_rc=1)
+    monkeypatch.setattr(downloader.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="could not transcode"):
+        downloader.download_video("https://example.com/watch?v=abc123", tmp_path)
+
+
+def test_transcode_that_stays_non_h264_fails_loudly(monkeypatch, tmp_path):
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    fake_run, _ = _codec_runner(["av1", "av1"])
     monkeypatch.setattr(downloader.subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="av1"):
         downloader.download_video("https://example.com/watch?v=abc123", tmp_path)
+
+
+class _ScriptedYoutubeDL(FakeYoutubeDL):
+    """Fails per (url, format, has_cookies) rule, else succeeds."""
+
+    attempts: list = []
+    fail_if = staticmethod(lambda url, opts: None)
+
+    def extract_info(self, url, download=True):
+        type(self).attempts.append((url, self.opts["format"], "cookiefile" in self.opts))
+        msg = type(self).fail_if(url, self.opts)
+        if msg:
+            raise downloader.yt_dlp.utils.DownloadError(msg)
+        return super().extract_info(url, download=True)
+
+
+def test_vimeo_login_error_retries_with_player_url(monkeypatch, tmp_path):
+    # Regression: vimeo.com page URLs fail anonymously with "The web client
+    # only works when logged-in"; player.vimeo.com/video/<id> works.
+    class VimeoYDL(_ScriptedYoutubeDL):
+        attempts = []
+        fail_if = staticmethod(
+            lambda url, opts: "ERROR: [vimeo] 76979871: The web client only works "
+            "when logged-in. Use --cookies" if "player." not in url else None
+        )
+
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", VimeoYDL)
+    downloader.download_video("https://vimeo.com/76979871", tmp_path)
+    assert [a[0] for a in VimeoYDL.attempts] == [
+        "https://vimeo.com/76979871",
+        "https://player.vimeo.com/video/76979871",
+    ]
+
+
+def test_vimeo_player_url_keeps_unlisted_hash():
+    assert (
+        downloader._vimeo_player_url("https://vimeo.com/76979871/abcdef1234")
+        == "https://player.vimeo.com/video/76979871?h=abcdef1234"
+    )
+    assert downloader._vimeo_player_url("https://youtube.com/watch?v=1") is None
+
+
+def test_vimeo_probe_retries_with_player_url(monkeypatch):
+    seen = []
+
+    class ProbeYDL(FakeYoutubeDL):
+        def extract_info(self, url, download=True):
+            seen.append(url)
+            if "player." not in url:
+                raise downloader.yt_dlp.utils.DownloadError(
+                    "ERROR: [vimeo] 1: The web client only works when logged-in."
+                )
+            return super().extract_info(url, download=False)
+
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", ProbeYDL)
+    out = downloader.probe_video("https://vimeo.com/76979871")
+    assert out["title"] == "Fake video"
+    assert seen[-1] == "https://player.vimeo.com/video/76979871"
+
+
+def test_format_unavailable_last_retry_drops_cookies(monkeypatch, tmp_path):
+    # Regression: YouTube 8eA4pXV2Jsw "Requested format is not available" in
+    # prod (2026-11-28) with a stale cookie jar.
+    class CookieYDL(_ScriptedYoutubeDL):
+        attempts = []
+        fail_if = staticmethod(
+            lambda url, opts: "ERROR: [youtube] x: Requested format is not available."
+            if "cookiefile" in opts else None
+        )
+
+    monkeypatch.setenv("YTDLP_COOKIES_FILE", "/nonexistent/cookies.txt")
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", CookieYDL)
+    downloader.download_video("https://example.com/watch?v=abc123", tmp_path)
+    assert [(a[1], a[2]) for a in CookieYDL.attempts] == [
+        (downloader.DOWNLOAD_FORMAT, True),
+        (downloader.FALLBACK_FORMAT, True),
+        (downloader.FALLBACK_FORMAT, False),
+    ]
 
 
 def test_unvalidatable_output_fails_loudly(monkeypatch, tmp_path):

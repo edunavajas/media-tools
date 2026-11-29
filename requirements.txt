@@ -1,8 +1,9 @@
 fastapi==0.141.1
 uvicorn[standard]==0.52.1
 httpx==0.28.1
-yt-dlp==2026.8.19
+yt-dlp==2026.11.23
 yt-dlp-ejs==0.8.0
+curl_cffi==0.17.0
 python-dotenv==1.2.2
 pydantic==2.13.4
 groq==1.6.0

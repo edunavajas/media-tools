@@ -25,6 +25,8 @@ from app.schemas import (
     JobDetail,
     JobSummary,
     SupportedSitesResponse,
+    TranscriptJobRequest,
+    TranscriptJobStatus,
     WhisperJobRequest,
 )
 
@@ -254,3 +256,63 @@ def get_download_file(job_id: str) -> StreamingResponse:
             )
         },
     )
+
+
+# ---------------------------------------------------------------- transcript
+
+
+@app.post("/transcript", response_model=JobCreated, status_code=202,
+          dependencies=AUTH)
+def create_transcript_job(req: TranscriptJobRequest) -> JobCreated:
+    if not req.url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="only http/https URLs")
+    store = get_store()
+    job_id = store.create_job(
+        "transcript",
+        {"url": req.url, "language": req.language},
+        config.data_dir() / "transcript" / "pending",
+    )
+    store.set_output_dir(job_id, config.data_dir() / "transcript" / job_id)
+    workers.submit(store, job_id, "transcript")
+    return JobCreated(job_id=job_id)
+
+
+def _get_transcript_job(job_id: str) -> dict:
+    job = get_store().get_job(job_id)
+    if job is None or job["kind"] != "transcript":
+        raise HTTPException(status_code=404, detail="transcript job not found")
+    return job
+
+
+@app.get("/transcript/{job_id}", response_model=TranscriptJobStatus,
+         dependencies=AUTH)
+def get_transcript_job(job_id: str) -> dict:
+    job = _get_transcript_job(job_id)
+    progress = job["progress"]
+    return {
+        "job_id": job["id"],
+        "status": job["status"],
+        "percent": progress.get("percent"),
+        "metadata": progress.get("metadata"),
+        "error": job["error"],
+    }
+
+
+@app.get("/transcript/{job_id}/file", dependencies=AUTH)
+def get_transcript_file(
+    job_id: str,
+    format: str = Query(default="srt", pattern="^(srt|txt|json)$"),
+) -> FileResponse:
+    job = _get_transcript_job(job_id)
+    if job["status"] == "expired":
+        raise HTTPException(status_code=410, detail="job expired and files deleted")
+    if job["status"] in ("queued", "running"):
+        raise HTTPException(status_code=409, detail="transcript is still running")
+    if job["status"] == "failed":
+        raise HTTPException(status_code=404, detail="job failed; files unavailable")
+    path = Path(job["output_dir"]) / f"transcript.{format}"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="transcript file not found")
+    media_type = "application/json" if format == "json" else "text/plain"
+    return FileResponse(path, media_type=media_type,
+                        filename=f"transcript.{format}")

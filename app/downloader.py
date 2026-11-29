@@ -1,5 +1,6 @@
 """Video download via the yt_dlp Python API, plus the supported-sites list."""
 import logging
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -25,7 +26,7 @@ DOWNLOAD_FORMAT = (
 )
 # Last-resort selector used only when the pinned branches match nothing: some
 # extractors report vcodec=None for H.264 streams, which the labels above
-# cannot see. _assert_h264_video still rejects the file if it is not really
+# cannot see. _ensure_h264_video then transcodes anything that is not really
 # H.264, so this never delivers AV1/VP9 to Premiere.
 FALLBACK_FORMAT = "bv*+ba/b"
 FORMAT_UNAVAILABLE_MARKER = "Requested format is not available"
@@ -99,13 +100,8 @@ def _download_ranges(
     return _ranges
 
 
-def _assert_h264_video(path: Path) -> None:
-    """Fail closed unless ffprobe reports the video stream as h264.
-
-    The format selector asks for avc1, but the produced file is the contract
-    with Premiere Pro: exit code alone is useless (a valid AV1 file exits 0) and
-    a corrupt file exits 1 with empty stdout, so both must be checked.
-    """
+def _video_codec(path: Path) -> str:
+    """Return the codec name ffprobe reports for the first video stream."""
     result = subprocess.run(
         [
             "ffprobe",
@@ -128,12 +124,126 @@ def _assert_h264_video(path: Path) -> None:
             f"could not validate downloaded file {path}: ffprobe exited "
             f"{result.returncode}: {result.stderr.strip()}"
         )
-    codec = result.stdout.strip()
+    return result.stdout.strip().split(",")[0]
+
+
+def _transcode_to_h264(path: Path) -> Path:
+    """Re-encode ``path`` to H.264/AAC mp4 in place and return its path."""
+    tmp = path.with_name(f"{path.stem}.h264tmp.mp4")
+    result = subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(path),
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart",
+            str(tmp),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"could not transcode {path} to h264: ffmpeg exited "
+            f"{result.returncode}: {result.stderr.strip()[-300:]}"
+        )
+    tmp.replace(path)
+    return path
+
+
+def _ensure_h264_video(path: Path) -> Path:
+    """Guarantee the delivered file is H.264 (the Premiere Pro contract).
+
+    Exit code alone is useless (a valid AV1 file exits 0) and a corrupt file
+    exits 1 with empty stdout, so ffprobe is checked. Sources that only offer
+    VP9/AV1 (Instagram DASH, X, Reddit...) are transcoded instead of rejected:
+    prod 2026-11-27 failed every Instagram post with "unsupported video codec
+    'vp9'".
+    """
+    codec = _video_codec(path)
+    if codec == "h264":
+        return path
+    logger.warning(f"{path.name}: codec {codec!r} is not h264; transcoding")
+    path = _transcode_to_h264(path)
+    codec = _video_codec(path)
     if codec != "h264":
         raise RuntimeError(
             f"unsupported video codec {codec!r}: expected h264 "
             "(Premiere Pro cannot decode AV1/VP9)"
         )
+    return path
+
+
+VIMEO_ID_RE = re.compile(
+    r"^https?://(?:www\.)?vimeo\.com/(?:[a-z]+/[^/]+/|(?:channels|groups)/[^/]+/videos/)?"
+    r"(?P<id>\d+)(?:/(?P<hash>[0-9a-f]{8,}))?/?(?:[?#].*)?$"
+)
+VIMEO_LOGIN_MARKER = "The web client only works when logged-in"
+
+
+def _vimeo_player_url(url: str) -> Optional[str]:
+    """Embed-player URL for a vimeo.com page URL.
+
+    yt-dlp's vimeo web client demands a login for anonymous page URLs, but the
+    player endpoint works without one for embeddable videos.
+    """
+    m = VIMEO_ID_RE.match(url)
+    if not m:
+        return None
+    player = f"https://player.vimeo.com/video/{m.group('id')}"
+    if m.group("hash"):
+        player += f"?h={m.group('hash')}"
+    return player
+
+
+def _extract_with_fallbacks(
+    url: str, ydl_opts: dict[str, Any]
+) -> dict[str, Any]:
+    """Run yt-dlp, retrying the known recoverable failure classes."""
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            return ydl.extract_info(url, download=True)
+    except yt_dlp.utils.DownloadError as e:
+        err = e
+    msg = str(err)
+
+    player = _vimeo_player_url(url)
+    if VIMEO_LOGIN_MARKER in msg and player:
+        logger.warning(f"vimeo page needs login for {url}; using player URL")
+        return _extract_with_fallbacks(player, ydl_opts)
+
+    if FORMAT_UNAVAILABLE_MARKER not in msg:
+        raise RuntimeError(f"yt-dlp download failed: {err}") from err
+
+    # The pinned codec branches matched no format. Retry codec-agnostic once:
+    # either the stream really lacks H.264 (the transcode step then fixes it)
+    # or the extractor mislabeled the codecs and this recovers the download.
+    logger.warning(
+        f"pinned H.264 format unavailable for {url}; "
+        "retrying with best available codec"
+    )
+    retry_opts = {**ydl_opts, "format": FALLBACK_FORMAT}
+    try:
+        with yt_dlp.YoutubeDL(retry_opts) as ydl:
+            return ydl.extract_info(url, download=True)
+    except yt_dlp.utils.DownloadError as retry_exc:
+        err = retry_exc
+
+    # Stale/anonymous cookies make YouTube serve only storyboards ("Requested
+    # format is not available" even for the permissive selector): last try
+    # without the cookie jar.
+    if FORMAT_UNAVAILABLE_MARKER in str(err) and retry_opts.get("cookiefile"):
+        logger.warning(f"still no formats for {url}; retrying without cookies")
+        nocookie = {k: v for k, v in retry_opts.items() if k != "cookiefile"}
+        try:
+            with yt_dlp.YoutubeDL(nocookie) as ydl:
+                return ydl.extract_info(url, download=True)
+        except yt_dlp.utils.DownloadError as last_exc:
+            err = last_exc
+    raise RuntimeError(f"yt-dlp download failed: {err}") from err
 
 
 def download_video(
@@ -225,27 +335,7 @@ def download_video(
         )
     ydl_opts.update(config.ytdlp_options())
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except yt_dlp.utils.DownloadError as e:
-        if FORMAT_UNAVAILABLE_MARKER not in str(e):
-            raise RuntimeError(f"yt-dlp download failed: {e}") from e
-        # The pinned codec branches matched no format. Retry codec-agnostic
-        # once: either the stream really lacks H.264 (the ffprobe guard below
-        # then fails the job with a clear codec error) or the extractor
-        # mislabeled the codecs and this recovers the download.
-        logger.warning(
-            f"pinned H.264 format unavailable for {url}; "
-            "retrying with best available codec"
-        )
-        try:
-            with yt_dlp.YoutubeDL({**ydl_opts, "format": FALLBACK_FORMAT}) as ydl:
-                info = ydl.extract_info(url, download=True)
-        except yt_dlp.utils.DownloadError as retry_exc:
-            raise RuntimeError(
-                f"yt-dlp download failed: {retry_exc}"
-            ) from retry_exc
+    info = _extract_with_fallbacks(url, ydl_opts)
 
     if info is None:
         raise RuntimeError("yt-dlp returned no info for the URL")
@@ -269,7 +359,7 @@ def download_video(
 
     # Covers the full download and the trim path alike: download_ranges
     # stream-copies, so a wrong-codec source survives the trim untouched.
-    _assert_h264_video(final_path)
+    final_path = _ensure_h264_video(final_path)
 
     # Some extractors (e.g. generic) report no filesize; stat the file.
     if metadata.get("filesize") is None:
@@ -297,7 +387,14 @@ def probe_video(url: str) -> dict[str, Any]:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as e:
-        raise RuntimeError(f"yt-dlp probe failed: {e}") from e
+        player = _vimeo_player_url(url)
+        if VIMEO_LOGIN_MARKER not in str(e) or not player:
+            raise RuntimeError(f"yt-dlp probe failed: {e}") from e
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(player, download=False)
+        except yt_dlp.utils.DownloadError as e2:
+            raise RuntimeError(f"yt-dlp probe failed: {e2}") from e2
 
     if info is None:
         raise RuntimeError("yt-dlp returned no info for the URL")
