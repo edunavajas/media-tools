@@ -5,8 +5,9 @@ if [ "$YTDLP_AUTOUPDATE" = "1" ]; then
     echo "YTDLP_AUTOUPDATE=1: upgrading yt-dlp..."
     # Best-effort: a PyPI outage must not crash-loop the container. The image
     # already ships a pinned yt-dlp, so falling back to it is safe.
-    # [default] keeps yt-dlp-ejs (JS challenge runtime) locked to yt-dlp.
-    pip install --no-cache-dir -U "yt-dlp[default]" \
+    # [default,curl-cffi] keeps yt-dlp-ejs (JS challenge runtime) locked to yt-dlp and
+    # curl-cffi enables browser impersonation (Instagram, etc.).
+    pip install --no-cache-dir -U "yt-dlp[default,curl-cffi]" \
         || echo "WARN: yt-dlp autoupdate failed; using image version"
 fi
 

@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from app import config, downloader, whisper_pipeline
+from app import config, downloader, transcript, whisper_pipeline
 from app.consolidate import build_channel_json
 from app.jobs_store import JobStore
 from app.whisper_pipeline import TranscriptionConfig, VideoTask
@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 whisper_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="whisper")
 download_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="download")
+transcript_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="transcript")
 
 JOB_TTL_HOURS = 2
 CLEANER_INTERVAL_SECONDS = 60
@@ -197,13 +198,87 @@ def run_download_job(store: JobStore, job_id: str) -> None:
             logger.exception(f"could not mark download job {job_id} as failed")
 
 
+def run_transcript_job(store: JobStore, job_id: str) -> None:
+    """Run a single-URL transcript job. Never raises: failures mark the job."""
+    output_dir: Optional[Path] = None
+    try:
+        job = store.get_job(job_id)
+        if job is None:
+            logger.error(f"transcript job {job_id} not found")
+            return
+        url = job["params"]["url"]
+        language = job["params"].get("language", "es")
+        output_dir = Path(job["output_dir"])
+
+        store.set_status(job_id, "running")
+        store.update_progress(job_id, percent=0.0, metadata=None)
+
+        info, segments = transcript.fetch_subtitles(url, output_dir, language)
+
+        video_id = str(info.get("id") or "video")
+        title = info.get("title") or "Unknown"
+        duration = info.get("duration")
+        duration = float(duration) if duration is not None else None
+        metadata = {
+            "title": title,
+            "extractor": info.get("extractor"),
+            "duration": duration,
+            "thumbnail": info.get("thumbnail"),
+        }
+
+        if segments:
+            source = "subtitles"
+            result = {
+                "text": "\n".join(s["text"] for s in segments).strip(),
+                "segments": segments,
+                "language": info.get("language") or language,
+                "duration": duration,
+            }
+            whisper_pipeline.save_transcription(
+                result, output_dir, video_id, title
+            )
+        else:
+            source = "whisper"
+            task = VideoTask(
+                video_id=video_id,
+                title=title,
+                url=url,
+                output_dir=output_dir,
+            )
+            cfg = _transcription_config(language)
+            _, ok, error = whisper_pipeline.process_video(
+                task, cfg, output_dir / ".cache", True, False, 3, 5.0
+            )
+            if not ok:
+                raise RuntimeError(error or "transcription failed")
+
+        store.update_progress(
+            job_id, percent=100.0, metadata={**metadata, "source": source}
+        )
+        store.set_status(job_id, "done", finished=True)
+    except Exception as e:
+        logger.exception(f"transcript job {job_id} failed")
+        if output_dir is not None:
+            shutil.rmtree(output_dir, ignore_errors=True)
+        try:
+            store.set_status(job_id, "failed", error=str(e), finished=True)
+        except Exception:
+            logger.exception(
+                f"could not mark transcript job {job_id} as failed"
+            )
+
+
 def submit(store: JobStore, job_id: str, kind: str) -> None:
     """Dispatch a job to its runner, inline (sync) or via the pools."""
-    runner = run_whisper_job if kind == "whisper" else run_download_job
+    if kind == "whisper":
+        runner, pool = run_whisper_job, whisper_pool
+    elif kind == "transcript":
+        runner, pool = run_transcript_job, transcript_pool
+    else:
+        runner, pool = run_download_job, download_pool
     if config.worker_mode() == "sync":
         runner(store, job_id)
     else:
-        pool = whisper_pool if kind == "whisper" else download_pool
         pool.submit(runner, store, job_id)
 
 
@@ -274,3 +349,4 @@ class TtlCleaner(threading.Thread):
 def shutdown_pools() -> None:
     whisper_pool.shutdown(wait=False, cancel_futures=True)
     download_pool.shutdown(wait=False, cancel_futures=True)
+    transcript_pool.shutdown(wait=False, cancel_futures=True)

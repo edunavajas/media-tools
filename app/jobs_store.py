@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 """
 
-_VALID_KINDS = {"whisper", "download"}
+_VALID_KINDS = {"whisper", "download", "transcript"}
 _VALID_STATUSES = {"queued", "running", "done", "failed", "expired"}
 
 

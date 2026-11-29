@@ -29,6 +29,19 @@ class DownloadProbe(BaseModel):
     is_live: bool = False
 
 
+class TranscriptJobRequest(BaseModel):
+    url: str
+    language: str = "es"
+
+
+class TranscriptJobStatus(BaseModel):
+    job_id: str
+    status: str
+    percent: Optional[float] = None
+    metadata: Optional[dict[str, Any]] = None
+    error: Optional[str] = None
+
+
 class JobCreated(BaseModel):
     job_id: str
     status: str = "queued"
