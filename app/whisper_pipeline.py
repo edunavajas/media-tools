@@ -201,7 +201,7 @@ def index_channel(channel_url: str) -> list[dict[str, Any]]:
         "--skip-download",
         "--no-warnings",
         "--extractor-args", "youtube:skip=authcheck",
-        *config.ytdlp_cli_args(),
+        *config.ytdlp_cli_args(channel_url),
         channel_url,
     ]
 
@@ -350,7 +350,7 @@ def download_audio(video_url: str, output_path: Path, cache_dir: Path) -> bool |
         "--cache-dir", str(cache_dir),
         "--no-warnings",
         "--no-playlist",
-        *config.ytdlp_cli_args(),
+        *config.ytdlp_cli_args(video_url),
         video_url,
     ]
 
