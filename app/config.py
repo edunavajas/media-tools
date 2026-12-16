@@ -88,9 +88,36 @@ def ytdlp_proxy_for(url: str | None) -> str | None:
     return None
 
 
+def ytdlp_socket_timeout() -> int:
+    """Seconds without a byte before yt-dlp gives up a connection (default 30)."""
+    return int(os.environ.get("YTDLP_SOCKET_TIMEOUT", "30"))
+
+
+def ytdlp_retries() -> int:
+    """Retries for HTTP errors, fragments and extractor requests (default 5)."""
+    return int(os.environ.get("YTDLP_RETRIES", "5"))
+
+
+def transcode_preset() -> str:
+    """libx264 preset of the VP9/AV1 -> H.264 fallback (default superfast; the fallback is the slow step of Instagram reels)."""
+    return os.environ.get("TRANSCODE_PRESET", "superfast")
+
+
+def transcode_timeout_seconds() -> int:
+    """Hard cap for one ffmpeg transcode (default 30 min)."""
+    return int(os.environ.get("TRANSCODE_TIMEOUT_SECONDS", "1800"))
+
+
 def ytdlp_options(url: str | None = None) -> dict[str, Any]:
     """Return yt-dlp Python API options from the environment."""
-    options: dict[str, Any] = {"js_runtimes": {ytdlp_js_runtime(): {}}}
+    options: dict[str, Any] = {
+        "js_runtimes": {ytdlp_js_runtime(): {}},
+        # A stalled connection must fail (and retry) instead of hanging the job forever.
+        "socket_timeout": ytdlp_socket_timeout(),
+        "retries": ytdlp_retries(),
+        "fragment_retries": ytdlp_retries(),
+        "extractor_retries": 3,
+    }
     cookies_file = os.environ.get("YTDLP_COOKIES_FILE")
     proxy = ytdlp_proxy_for(url)
     if cookies_file:
@@ -102,7 +129,12 @@ def ytdlp_options(url: str | None = None) -> dict[str, Any]:
 
 def ytdlp_cli_args(url: str | None = None) -> list[str]:
     """Return yt-dlp CLI arguments without exposing secret values."""
-    args: list[str] = ["--js-runtimes", ytdlp_js_runtime()]
+    args: list[str] = [
+        "--js-runtimes", ytdlp_js_runtime(),
+        "--socket-timeout", str(ytdlp_socket_timeout()),
+        "--retries", str(ytdlp_retries()),
+        "--fragment-retries", str(ytdlp_retries()),
+    ]
     cookies_file = os.environ.get("YTDLP_COOKIES_FILE")
     proxy = ytdlp_proxy_for(url)
     if cookies_file:
