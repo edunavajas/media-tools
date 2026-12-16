@@ -66,6 +66,10 @@ Todas las rutas requieren `Authorization: Bearer $MEDIA_TOOLS_TOKEN` salvo `GET 
 | `GET /transcript/{id}` | Estado + metadatos (`source: subtitles\|whisper`) |
 | `GET /transcript/{id}/file?format=srt\|txt\|json` | Fichero de transcripción (409/410) |
 
+### Tiempos y reintentos de descarga
+
+yt-dlp corta una conexión sin datos tras `YTDLP_SOCKET_TIMEOUT` s (30) y reintenta `YTDLP_RETRIES` veces (5) peticiones, fragmentos y extractor. La conversión a H.264 (VP9/AV1, p. ej. reels de Instagram) usa `TRANSCODE_PRESET` (superfast) y se corta a los `TRANSCODE_TIMEOUT_SECONDS` (1800).
+
 ### Ciclo de vida de un job
 
 `queued → running → done|failed`, y `done|failed → expired` 2 h después de `finished_at` (el limpiador corre al arrancar y cada minuto). Un mp4 completado se borra cuando su descarga llega a EOF; las descargas interrumpidas conservan el fichero hasta el TTL. Las transcripciones quedan disponibles hasta ese mismo TTL. Al arrancar, los jobs en `queued|running` se marcan como `failed` con `"service restarted"`.

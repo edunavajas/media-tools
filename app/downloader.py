@@ -118,6 +118,7 @@ def _video_codec(path: Path) -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     if result.returncode != 0:
         raise RuntimeError(
@@ -130,20 +131,14 @@ def _video_codec(path: Path) -> str:
 def _transcode_to_h264(path: Path) -> Path:
     """Re-encode ``path`` to H.264/AAC mp4 in place and return its path."""
     tmp = path.with_name(f"{path.stem}.h264tmp.mp4")
-    result = subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error", "-i", str(path),
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "160k",
-            "-movflags", "+faststart",
-            str(tmp),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = _run_ffmpeg(path, tmp)
+    except subprocess.TimeoutExpired as exc:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"could not transcode {path} to h264: ffmpeg timed out after "
+            f"{config.transcode_timeout_seconds()}s"
+        ) from exc
     if result.returncode != 0:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(
@@ -152,6 +147,25 @@ def _transcode_to_h264(path: Path) -> Path:
         )
     tmp.replace(path)
     return path
+
+
+def _run_ffmpeg(path: Path, tmp: Path) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(path),
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-c:v", "libx264", "-preset", config.transcode_preset(), "-crf", "21",
+            "-threads", "0",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart",
+            str(tmp),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=config.transcode_timeout_seconds(),
+    )
 
 
 def _ensure_h264_video(path: Path) -> Path:
