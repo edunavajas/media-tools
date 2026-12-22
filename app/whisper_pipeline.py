@@ -589,6 +589,13 @@ def transcribe_audio_nan(
 _FALLBACK_STATUSES = {401, 402, 403, 408, 429}
 
 
+# A key the provider rejected (bad or out of credit) stays so for a while:
+# start with the other provider instead of wasting a call on every audio.
+_REJECTED_STATUSES = {401, 402}
+_REJECTED_SECONDS = 3600
+_rejected_until: dict[str, float] = {}
+
+
 class TranscriptionError(Exception):
     """Every usable provider failed. Carries no provider response body."""
 
@@ -608,7 +615,10 @@ def provider_chain(config: TranscriptionConfig) -> list[str]:
     keys = {"nan": config.api_key, "groq": config.groq_api_key}
     first = "groq" if config.provider.strip().lower() == "groq" else "nan"
     order = [first, "nan" if first == "groq" else "groq"]
-    return [name for name in order if keys[name]]
+    usable = [name for name in order if keys[name]]
+    now = time.monotonic()
+    # Stable sort: a rejected provider goes last, it is never dropped.
+    return sorted(usable, key=lambda name: _rejected_until.get(name, 0) > now)
 
 
 def transcribe_with_fallback(
@@ -628,9 +638,13 @@ def transcribe_with_fallback(
     for name in provider_chain(config):
         call = transcribe_audio_groq if name == "groq" else transcribe_audio_nan
         try:
-            return call(audio_path, config, prompt, granularities)
+            result = call(audio_path, config, prompt, granularities)
+            _rejected_until.pop(name, None)
+            return result
         except Exception as error:
             status = _status_of(error)
+            if status in _REJECTED_STATUSES:
+                _rejected_until[name] = time.monotonic() + _REJECTED_SECONDS
             detail = f"returned {status}" if status else "did not answer"
             failures.append(f"{name} {detail}")
             logger.error(f"Transcription provider {name} {detail} ({type(error).__name__})")

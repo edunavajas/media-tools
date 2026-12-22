@@ -168,3 +168,35 @@ def test_the_whisper_pipeline_uses_the_same_fallback(tmp_path, monkeypatch):
     result = whisper_pipeline.transcribe_audio(audio, config)
     assert result["text"] == "hola mundo"
     assert fake.calls == ["nan", "groq"]
+
+
+@pytest.mark.parametrize("failure", [401, 402])
+def test_a_rejected_key_is_not_tried_first_for_an_hour(client, keys, monkeypatch, failure):
+    fake = Providers(monkeypatch, nan=failure)
+    clock = [1000.0]
+    monkeypatch.setattr(whisper_pipeline.time, "monotonic", lambda: clock[0])
+    post(client)
+    fake.calls.clear()
+    clock[0] += 3599
+    post(client)
+    assert fake.calls == ["groq"]
+    fake.calls.clear()
+    clock[0] += 2
+    post(client)
+    assert fake.calls == ["nan", "groq"]
+
+
+def test_the_rejected_provider_is_still_the_last_resort(client, keys, monkeypatch):
+    fake = Providers(monkeypatch, nan=401)
+    post(client)
+    fake = Providers(monkeypatch, groq=500)
+    assert post(client).status_code == 200
+    assert fake.calls == ["groq", "nan"]
+
+
+def test_a_rate_limit_is_not_remembered(client, keys, monkeypatch):
+    fake = Providers(monkeypatch, nan=429)
+    post(client)
+    fake.calls.clear()
+    post(client)
+    assert fake.calls == ["nan", "groq"]

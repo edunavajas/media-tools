@@ -6,6 +6,14 @@ TEST_TOKEN = "test-token"
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_TOKEN}"}
 
 
+@pytest.fixture(autouse=True)
+def forget_rejected_providers():
+    """The memory of rejected keys lives in the process: never between tests."""
+    from app import whisper_pipeline
+
+    getattr(whisper_pipeline, "_rejected_until", {}).clear()
+
+
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     """TestClient with token configured and jobs running inline."""
