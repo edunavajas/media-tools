@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from app import config, workers
 from app.auth import require_token
+from app.openai_api import router as openai_router
 from app.downloader import (
     SUPPORTED_SITES,
     SUPPORTED_SITES_NOTE,
@@ -68,6 +69,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="media-tools", lifespan=lifespan)
 
 AUTH = [Depends(require_token)]
+
+app.include_router(openai_router)
 
 
 @app.get("/health")

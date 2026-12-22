@@ -7,3 +7,4 @@ curl_cffi==0.17.0
 python-dotenv==1.2.2
 pydantic==2.13.4
 groq==1.6.0
+python-multipart==0.0.37

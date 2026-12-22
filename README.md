@@ -111,6 +111,12 @@ MEDIA_TOOLS_TOKEN=secret NAN_API_KEY=... \
 
 La transcripción usa Nan Builders por defecto (`NAN_BASE_URL`, `NAN_API_KEY`, `NAN_MODEL=whisper`), que alcanza `POST /audio/transcriptions` con Bearer. Para usar Groq, pon `TRANSCRIPTION_PROVIDER=groq` y `GROQ_API_KEY`.
 
+Si el proveedor configurado responde 401, 402, 403, 408, 429 o 5xx, o no contesta, se prueba con el otro (si tiene clave).
+
+### API compatible con OpenAI
+
+`POST /v1/audio/transcriptions` (multipart: `file`, `model`, `language`, `prompt`, `response_format` = `json`, `text` o `verbose_json`, `timestamp_granularities[]`) y `GET /v1/models`, con el mismo Bearer.
+
 Docker:
 
 ```bash

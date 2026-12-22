@@ -45,6 +45,8 @@ class TranscriptionConfig:
     api_key: str | None = None
     groq_api_key: str | None = None
     groq_model: str = "whisper-large-v3-turbo"
+    # None keeps the Groq SDK default.
+    max_retries: int | None = None
 
 
 @dataclass
@@ -406,13 +408,10 @@ def transcribe_audio_openai_compatible(
     audio_path: Path,
     config: TranscriptionConfig,
     client: httpx.Client,
-) -> Optional[dict[str, Any]]:
-    """
-    Transcribe audio using an OpenAI-compatible API endpoint.
-
-    Returns:
-        Transcription result dict or None if failed
-    """
+    prompt: str | None = None,
+    granularities: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Transcribe through an OpenAI-compatible endpoint. Raises on failure."""
     url = f"{config.base_url.rstrip('/')}{config.endpoint}"
     headers = (
         {"Authorization": f"Bearer {config.api_key}"} if config.api_key else None
@@ -420,39 +419,36 @@ def transcribe_audio_openai_compatible(
 
     logger.debug(f"Transcribing via OpenAI-compatible API: {url}")
 
-    try:
-        with audio_path.open("rb") as audio_file:
-            files = {"file": (audio_path.name, audio_file, "audio/mpeg")}
-            data = {
-                "model": config.model,
-                "language": config.language,
-                "response_format": "verbose_json",
-            }
+    with audio_path.open("rb") as audio_file:
+        files = {"file": (audio_path.name, audio_file, "audio/mpeg")}
+        data: dict[str, Any] = {
+            "model": config.model,
+            "response_format": "verbose_json",
+        }
+        if config.language:
+            data["language"] = config.language
+        if prompt:
+            data["prompt"] = prompt
+        if granularities:
+            data["timestamp_granularities[]"] = list(granularities)
 
-            logger.info(
-                f"Sending transcription request: model={config.model}, "
-                f"language={config.language}"
-            )
+        logger.info(
+            f"Sending transcription request: model={config.model}, "
+            f"language={config.language or 'auto'}"
+        )
 
-            response = client.post(
-                url,
-                files=files,
-                data=data,
-                headers=headers,
-                timeout=config.timeout,
-            )
-            response.raise_for_status()
+        response = client.post(
+            url,
+            files=files,
+            data=data,
+            headers=headers,
+            timeout=config.timeout,
+        )
+        response.raise_for_status()
 
-            result = response.json()
-            _check_language(result, config.language)
-            return result
-
-    except httpx.HTTPStatusError as e:
-        logger.error(f"HTTP error {e.response.status_code}: {e.response.text}")
-        return None
-    except Exception as e:
-        logger.error(f"Transcription error: {e}")
-        return None
+        result = response.json()
+        _check_language(result, config.language)
+        return result
 
 
 def _serialize_groq_value(value: Any) -> Any:
@@ -474,12 +470,15 @@ def _normalize_groq_response(response: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise TypeError("Groq transcription response was not an object")
 
-    return {
+    result = {
         "text": payload.get("text", ""),
         "segments": payload.get("segments") or [],
         "language": payload.get("language"),
         "duration": payload.get("duration"),
     }
+    if payload.get("words"):
+        result["words"] = payload["words"]
+    return result
 
 
 def _prepare_audio_for_api(audio_path: Path) -> tuple[Path, Path | None]:
@@ -530,37 +529,38 @@ def _prepare_audio_for_api(audio_path: Path) -> tuple[Path, Path | None]:
 def transcribe_audio_groq(
     audio_path: Path,
     config: TranscriptionConfig,
-) -> Optional[dict[str, Any]]:
-    """Transcribe audio through the official Groq Python SDK."""
-    if not config.groq_api_key:
-        logger.error("Groq transcription unavailable: GROQ_API_KEY is not configured")
-        return None
-
-    prepared_path: Path | None = None
-    temporary_path: Path | None = None
+    prompt: str | None = None,
+    granularities: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Transcribe through the official Groq Python SDK. Raises on failure."""
+    prepared_path, temporary_path = _prepare_audio_for_api(audio_path)
     try:
-        prepared_path, temporary_path = _prepare_audio_for_api(audio_path)
-
         # Import lazily so the Nan path does not depend on the optional SDK
         # being importable during local/test-only use.
         from groq import Groq
 
-        client = Groq(api_key=config.groq_api_key, timeout=config.timeout)
+        options: dict[str, Any] = {
+            "api_key": config.groq_api_key,
+            "timeout": config.timeout,
+        }
+        if config.max_retries is not None:
+            options["max_retries"] = config.max_retries
+        client = Groq(**options)
+        request: dict[str, Any] = {
+            "model": config.groq_model,
+            "response_format": "verbose_json",
+            "timestamp_granularities": list(granularities) or ["segment"],
+        }
+        if config.language:
+            request["language"] = config.language
+        if prompt:
+            request["prompt"] = prompt
         with prepared_path.open("rb") as audio_file:
-            response = client.audio.transcriptions.create(
-                file=audio_file,
-                model=config.groq_model,
-                response_format="verbose_json",
-                language=config.language,
-                timestamp_granularities=["segment"],
-            )
+            response = client.audio.transcriptions.create(file=audio_file, **request)
 
         result = _normalize_groq_response(response)
         _check_language(result, config.language)
         return result
-    except Exception:
-        logger.error("Groq transcription failed")
-        return None
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -569,19 +569,77 @@ def transcribe_audio_groq(
 def transcribe_audio_nan(
     audio_path: Path,
     config: TranscriptionConfig,
-) -> Optional[dict[str, Any]]:
-    """Transcribe audio through Nan Builders' OpenAI-compatible Whisper API."""
-    if not config.api_key:
-        logger.error("Nan transcription unavailable: NAN_API_KEY is not configured")
-        return None
-
+    prompt: str | None = None,
+    granularities: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Transcribe through Nan Builders' OpenAI-compatible Whisper API."""
     prepared_path, temporary_path = _prepare_audio_for_api(audio_path)
     try:
         with httpx.Client() as client:
-            return transcribe_audio_openai_compatible(prepared_path, config, client)
+            return transcribe_audio_openai_compatible(
+                prepared_path, config, client, prompt, granularities
+            )
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+# Another provider may well succeed where this status failed: bad or exhausted
+# key, rate limit, provider outage. Any other status is our request's fault.
+_FALLBACK_STATUSES = {401, 402, 403, 408, 429}
+
+
+class TranscriptionError(Exception):
+    """Every usable provider failed. Carries no provider response body."""
+
+    def __init__(self, message: str, status: int | None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _status_of(error: Exception) -> int | None:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code
+    return getattr(error, "status_code", None)
+
+
+def provider_chain(config: TranscriptionConfig) -> list[str]:
+    """The configured provider first, then the other one; only those with a key."""
+    keys = {"nan": config.api_key, "groq": config.groq_api_key}
+    first = "groq" if config.provider.strip().lower() == "groq" else "nan"
+    order = [first, "nan" if first == "groq" else "groq"]
+    return [name for name in order if keys[name]]
+
+
+def transcribe_with_fallback(
+    audio_path: Path,
+    config: TranscriptionConfig,
+    prompt: str | None = None,
+    granularities: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """
+    Transcribe with the configured provider, falling back to the other one.
+
+    Raises:
+        TranscriptionError: status None means no provider has a key.
+    """
+    failures: list[str] = []
+    status: int | None = None
+    for name in provider_chain(config):
+        call = transcribe_audio_groq if name == "groq" else transcribe_audio_nan
+        try:
+            return call(audio_path, config, prompt, granularities)
+        except Exception as error:
+            status = _status_of(error)
+            detail = f"returned {status}" if status else "did not answer"
+            failures.append(f"{name} {detail}")
+            logger.error(f"Transcription provider {name} {detail} ({type(error).__name__})")
+            if status and status < 500 and status not in _FALLBACK_STATUSES:
+                raise TranscriptionError("; ".join(failures), status) from error
+            status = status or 502
+    if not failures:
+        raise TranscriptionError("no transcription provider is configured", None)
+    raise TranscriptionError("; ".join(failures), status)
 
 
 def transcribe_audio(
@@ -589,15 +647,16 @@ def transcribe_audio(
     config: TranscriptionConfig,
 ) -> Optional[dict[str, Any]]:
     """
-    Transcribe audio through the configured provider.
+    Transcribe audio for the channel pipeline.
 
     Returns:
         Transcription result dict or None if failed
     """
-    if config.provider.strip().lower() == "groq":
-        return transcribe_audio_groq(audio_path, config)
-
-    return transcribe_audio_nan(audio_path, config)
+    try:
+        return transcribe_with_fallback(audio_path, config)
+    except TranscriptionError as error:
+        logger.error(f"Transcription failed: {error}")
+        return None
 
 
 def format_timestamp(seconds: float) -> str:
