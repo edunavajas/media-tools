@@ -11,14 +11,19 @@ from app import config
 _bearer = HTTPBearer(auto_error=False)
 
 
+def token_problem(token: str | None) -> tuple[int, str] | None:
+    """Why this bearer token is not accepted, as (status, detail); None if it is."""
+    expected = config.media_tools_token()
+    if not expected:
+        return 500, "MEDIA_TOOLS_TOKEN is not configured; service is fail-closed"
+    if token != expected:
+        return 401, "invalid or missing bearer token"
+    return None
+
+
 def require_token(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> None:
-    expected = config.media_tools_token()
-    if not expected:
-        raise HTTPException(
-            status_code=500,
-            detail="MEDIA_TOOLS_TOKEN is not configured; service is fail-closed",
-        )
-    if credentials is None or credentials.credentials != expected:
-        raise HTTPException(status_code=401, detail="invalid or missing bearer token")
+    problem = token_problem(credentials.credentials if credentials else None)
+    if problem:
+        raise HTTPException(status_code=problem[0], detail=problem[1])
