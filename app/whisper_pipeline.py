@@ -12,13 +12,16 @@ Adapted from tools/channel_index.py and tools/transcribe_channel.py:
 import json
 import logging
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Optional
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import httpx
@@ -47,6 +50,17 @@ class TranscriptionConfig:
     groq_model: str = "whisper-large-v3-turbo"
     # None keeps the Groq SDK default.
     max_retries: int | None = None
+
+
+@dataclass(frozen=True)
+class UploadedAudio:
+    """Audio the web server already holds, sent as it is instead of copied to a path.
+
+    Whoever created ``file`` closes it. It must not exceed AUDIO_API_SIZE_THRESHOLD:
+    re-encoding needs a real path.
+    """
+    name: str
+    file: BinaryIO
 
 
 @dataclass
@@ -404,8 +418,26 @@ def _check_language(result: dict[str, Any], requested: str) -> None:
         )
 
 
+@contextmanager
+def _open_audio(audio: Path | UploadedAudio) -> Iterator[BinaryIO]:
+    """The audio from its first byte, also when another provider already read it."""
+    if isinstance(audio, UploadedAudio):
+        audio.file.seek(0)
+        yield audio.file
+    else:
+        with audio.open("rb") as audio_file:
+            yield audio_file
+
+
+@lru_cache(maxsize=1)
+def _tls_context() -> ssl.SSLContext:
+    """httpx's default context, built once: loading the CA bundle takes longer
+    than everything else this service does for a small audio."""
+    return httpx.create_ssl_context()
+
+
 def transcribe_audio_openai_compatible(
-    audio_path: Path,
+    audio_path: Path | UploadedAudio,
     config: TranscriptionConfig,
     client: httpx.Client,
     prompt: str | None = None,
@@ -419,7 +451,7 @@ def transcribe_audio_openai_compatible(
 
     logger.debug(f"Transcribing via OpenAI-compatible API: {url}")
 
-    with audio_path.open("rb") as audio_file:
+    with _open_audio(audio_path) as audio_file:
         files = {"file": (audio_path.name, audio_file, "audio/mpeg")}
         data: dict[str, Any] = {
             "model": config.model,
@@ -527,61 +559,53 @@ def _prepare_audio_for_api(audio_path: Path) -> tuple[Path, Path | None]:
 
 
 def transcribe_audio_groq(
-    audio_path: Path,
+    audio_path: Path | UploadedAudio,
     config: TranscriptionConfig,
     prompt: str | None = None,
     granularities: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Transcribe through the official Groq Python SDK. Raises on failure."""
-    prepared_path, temporary_path = _prepare_audio_for_api(audio_path)
-    try:
-        # Import lazily so the Nan path does not depend on the optional SDK
-        # being importable during local/test-only use.
-        from groq import Groq
+    # Import lazily so the Nan path does not depend on the optional SDK
+    # being importable during local/test-only use.
+    from groq import Groq
 
-        options: dict[str, Any] = {
-            "api_key": config.groq_api_key,
-            "timeout": config.timeout,
-        }
-        if config.max_retries is not None:
-            options["max_retries"] = config.max_retries
-        client = Groq(**options)
-        request: dict[str, Any] = {
-            "model": config.groq_model,
-            "response_format": "verbose_json",
-            "timestamp_granularities": list(granularities) or ["segment"],
-        }
-        if config.language:
-            request["language"] = config.language
-        if prompt:
-            request["prompt"] = prompt
-        with prepared_path.open("rb") as audio_file:
-            response = client.audio.transcriptions.create(file=audio_file, **request)
+    options: dict[str, Any] = {
+        "api_key": config.groq_api_key,
+        "timeout": config.timeout,
+    }
+    if config.max_retries is not None:
+        options["max_retries"] = config.max_retries
+    client = Groq(**options)
+    request: dict[str, Any] = {
+        "model": config.groq_model,
+        "response_format": "verbose_json",
+        "timestamp_granularities": list(granularities) or ["segment"],
+    }
+    if config.language:
+        request["language"] = config.language
+    if prompt:
+        request["prompt"] = prompt
+    with _open_audio(audio_path) as audio_file:
+        # An upload's file carries no name of its own: give it to the SDK alongside.
+        file = (audio_path.name, audio_file) if isinstance(audio_path, UploadedAudio) else audio_file
+        response = client.audio.transcriptions.create(file=file, **request)
 
-        result = _normalize_groq_response(response)
-        _check_language(result, config.language)
-        return result
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    result = _normalize_groq_response(response)
+    _check_language(result, config.language)
+    return result
 
 
 def transcribe_audio_nan(
-    audio_path: Path,
+    audio_path: Path | UploadedAudio,
     config: TranscriptionConfig,
     prompt: str | None = None,
     granularities: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Transcribe through Nan Builders' OpenAI-compatible Whisper API."""
-    prepared_path, temporary_path = _prepare_audio_for_api(audio_path)
-    try:
-        with httpx.Client() as client:
-            return transcribe_audio_openai_compatible(
-                prepared_path, config, client, prompt, granularities
-            )
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    with httpx.Client(verify=_tls_context()) as client:
+        return transcribe_audio_openai_compatible(
+            audio_path, config, client, prompt, granularities
+        )
 
 
 # Another provider may well succeed where this status failed: bad or exhausted
@@ -622,7 +646,7 @@ def provider_chain(config: TranscriptionConfig) -> list[str]:
 
 
 def transcribe_with_fallback(
-    audio_path: Path,
+    audio_path: Path | UploadedAudio,
     config: TranscriptionConfig,
     prompt: str | None = None,
     granularities: tuple[str, ...] = (),
@@ -630,27 +654,40 @@ def transcribe_with_fallback(
     """
     Transcribe with the configured provider, falling back to the other one.
 
+    A file over the upload limit is re-encoded once and both providers share it.
+
     Raises:
         TranscriptionError: status None means no provider has a key.
     """
     failures: list[str] = []
     status: int | None = None
-    for name in provider_chain(config):
-        call = transcribe_audio_groq if name == "groq" else transcribe_audio_nan
-        try:
-            result = call(audio_path, config, prompt, granularities)
-            _rejected_until.pop(name, None)
-            return result
-        except Exception as error:
-            status = _status_of(error)
-            if status in _REJECTED_STATUSES:
-                _rejected_until[name] = time.monotonic() + _REJECTED_SECONDS
-            detail = f"returned {status}" if status else "did not answer"
-            failures.append(f"{name} {detail}")
-            logger.error(f"Transcription provider {name} {detail} ({type(error).__name__})")
-            if status and status < 500 and status not in _FALLBACK_STATUSES:
-                raise TranscriptionError("; ".join(failures), status) from error
-            status = status or 502
+    prepared: Path | UploadedAudio | None = None
+    temporary_path: Path | None = None
+    try:
+        for name in provider_chain(config):
+            call = transcribe_audio_groq if name == "groq" else transcribe_audio_nan
+            try:
+                if prepared is None:
+                    if isinstance(audio_path, Path):
+                        prepared, temporary_path = _prepare_audio_for_api(audio_path)
+                    else:
+                        prepared = audio_path
+                result = call(prepared, config, prompt, granularities)
+                _rejected_until.pop(name, None)
+                return result
+            except Exception as error:
+                status = _status_of(error)
+                if status in _REJECTED_STATUSES:
+                    _rejected_until[name] = time.monotonic() + _REJECTED_SECONDS
+                detail = f"returned {status}" if status else "did not answer"
+                failures.append(f"{name} {detail}")
+                logger.error(f"Transcription provider {name} {detail} ({type(error).__name__})")
+                if status and status < 500 and status not in _FALLBACK_STATUSES:
+                    raise TranscriptionError("; ".join(failures), status) from error
+                status = status or 502
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
     if not failures:
         raise TranscriptionError("no transcription provider is configured", None)
     raise TranscriptionError("; ".join(failures), status)
