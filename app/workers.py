@@ -295,11 +295,22 @@ def begin_download(
         if job_id in _active_downloads:
             return None, "busy"
         output_dir = Path(job["output_dir"])
-        mp4s = sorted(output_dir.glob("*.mp4")) if output_dir.exists() else []
-        if not mp4s:
+        filename = job["progress"].get("filename")
+        if filename:
+            # run_download_job records the validated basename before marking done.
+            if Path(filename).name != filename:
+                return None, "missing"
+            artifact = output_dir / filename
+        else:
+            # Older jobs may have no filename. Only serve an unambiguous result.
+            mp4s = list(output_dir.glob("*.mp4"))
+            if len(mp4s) != 1:
+                return None, "missing"
+            artifact = mp4s[0]
+        if artifact.suffix != ".mp4" or artifact.is_symlink() or not artifact.is_file():
             return None, "missing"
         _active_downloads.add(job_id)
-        return mp4s[0], "ready"
+        return artifact, "ready"
 
 
 def finish_download(job_id: str, output_dir: Path, completed: bool) -> None:
