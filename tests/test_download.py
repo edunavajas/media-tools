@@ -350,6 +350,52 @@ def test_non_h264_output_is_transcoded(monkeypatch, tmp_path):
     assert not list(tmp_path.glob("*.h264tmp.mp4"))
 
 
+@pytest.mark.parametrize("ext,codec", [("webm", "vp9"), ("mkv", "h264")])
+def test_non_mp4_download_serves_converted_file(client, monkeypatch, ext, codec):
+    class OtherContainer(FakeYoutubeDL):
+        def extract_info(self, url, download=True):
+            info = super().extract_info(url, download)
+            entry = info["requested_downloads"][0]
+            old = Path(entry["filepath"])
+            source = old.with_suffix(f".{ext}")
+            old.rename(source)
+            old.write_bytes(b"unused intermediate")
+            source.write_bytes(b"source")
+            entry["filepath"] = str(source)
+            info["filesize"] = source.stat().st_size
+            return info
+
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", OtherContainer)
+    run, calls = _codec_runner([codec, "h264"])
+    monkeypatch.setattr(downloader.subprocess, "run", run)
+    result = client.post(
+        "/download", json={"url": "https://example.test/clip"}, headers=AUTH_HEADERS
+    )
+    job_id = result.json()["job_id"]
+    job = main.get_store().get_job(job_id)
+    assert job["status"] == "done"
+    assert job["progress"]["metadata"]["filesize"] == len(FAKE_FILE_BYTES)
+    assert calls == ["ffprobe", "ffmpeg", "ffprobe"]
+    original = Path(job["output_dir"]) / "Fake video [abc123].mp4"
+    assert original.read_bytes() == b"unused intermediate"
+    resp = client.get(f"/download/{job_id}/file", headers=AUTH_HEADERS)
+    assert resp.status_code == 200 and resp.content == FAKE_FILE_BYTES
+    assert resp.headers["content-disposition"].endswith(".mp4")
+    assert client.get(f"/download/{job_id}/file", headers=AUTH_HEADERS).status_code == 404
+
+
+def test_missing_recorded_file_never_serves_another_mp4(client, monkeypatch):
+    _mock_ydl(monkeypatch)
+    result = client.post(
+        "/download", json={"url": "https://example.test/clip"}, headers=AUTH_HEADERS
+    )
+    job_id = result.json()["job_id"]
+    job = main.get_store().get_job(job_id)
+    folder = Path(job["output_dir"])
+    (folder / job["progress"]["filename"]).rename(folder / "other.mp4")
+    assert client.get(f"/download/{job_id}/file", headers=AUTH_HEADERS).status_code == 404
+
+
 def test_transcode_failure_fails_loudly(monkeypatch, tmp_path):
     monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL)
     fake_run, _ = _codec_runner(["av1"], ffmpeg_rc=1)

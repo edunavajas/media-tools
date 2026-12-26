@@ -2,6 +2,7 @@
 import logging
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -128,35 +129,50 @@ def _video_codec(path: Path) -> str:
     return result.stdout.strip().split(",")[0]
 
 
-def _transcode_to_h264(path: Path) -> Path:
-    """Re-encode ``path`` to H.264/AAC mp4 in place and return its path."""
-    tmp = path.with_name(f"{path.stem}.h264tmp.mp4")
-    try:
-        result = _run_ffmpeg(path, tmp)
-    except subprocess.TimeoutExpired as exc:
-        tmp.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"could not transcode {path} to h264: ffmpeg timed out after "
-            f"{config.transcode_timeout_seconds()}s"
-        ) from exc
-    if result.returncode != 0:
-        tmp.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"could not transcode {path} to h264: ffmpeg exited "
-            f"{result.returncode}: {result.stderr.strip()[-300:]}"
-        )
-    tmp.replace(path)
-    return path
+def _transcode_to_h264(path: Path, *, copy_video: bool = False) -> Path:
+    """Produce a validated MP4, preserving an existing H.264 video stream."""
+    target = path.with_suffix(".mp4")
+    # A merge may have left another MP4 with this basename in the job directory.
+    index = 0
+    while target != path and target.exists():
+        index += 1
+        target = path.with_name(f"{path.stem}.converted-{index}.mp4")
+    with tempfile.TemporaryDirectory(dir=path.parent) as work:
+        tmp = Path(work) / "output.mp4"
+        try:
+            result = _run_ffmpeg(path, tmp, copy_video=copy_video)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"could not transcode {path} to h264: ffmpeg timed out after "
+                f"{config.transcode_timeout_seconds()}s"
+            ) from exc
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"could not transcode {path} to h264: ffmpeg exited "
+                f"{result.returncode}: {result.stderr.strip()[-300:]}"
+            )
+        codec = _video_codec(tmp)
+        if codec != "h264":
+            raise RuntimeError(
+                f"unsupported video codec {codec!r}: expected h264 "
+                "(Premiere Pro cannot decode AV1/VP9)"
+            )
+        tmp.replace(target)
+    return target
 
 
-def _run_ffmpeg(path: Path, tmp: Path) -> "subprocess.CompletedProcess[str]":
+def _run_ffmpeg(
+    path: Path, tmp: Path, *, copy_video: bool
+) -> "subprocess.CompletedProcess[str]":
+    video = ["-c:v", "copy"] if copy_video else [
+        "-c:v", "libx264", "-preset", config.transcode_preset(), "-crf", "21",
+        "-threads", "0", "-pix_fmt", "yuv420p",
+    ]
     return subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error", "-i", str(path),
             "-map", "0:v:0", "-map", "0:a:0?",
-            "-c:v", "libx264", "-preset", config.transcode_preset(), "-crf", "21",
-            "-threads", "0",
-            "-pix_fmt", "yuv420p",
+            *video,
             "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart",
             str(tmp),
@@ -178,17 +194,10 @@ def _ensure_h264_video(path: Path) -> Path:
     'vp9'".
     """
     codec = _video_codec(path)
-    if codec == "h264":
+    if codec == "h264" and path.suffix == ".mp4":
         return path
-    logger.warning(f"{path.name}: codec {codec!r} is not h264; transcoding")
-    path = _transcode_to_h264(path)
-    codec = _video_codec(path)
-    if codec != "h264":
-        raise RuntimeError(
-            f"unsupported video codec {codec!r}: expected h264 "
-            "(Premiere Pro cannot decode AV1/VP9)"
-        )
-    return path
+    logger.info("Preparing MP4 for %s (video codec %s)", path.name, codec)
+    return _transcode_to_h264(path, copy_video=codec == "h264")
 
 
 VIMEO_ID_RE = re.compile(
@@ -375,9 +384,8 @@ def download_video(
     # stream-copies, so a wrong-codec source survives the trim untouched.
     final_path = _ensure_h264_video(final_path)
 
-    # Some extractors (e.g. generic) report no filesize; stat the file.
-    if metadata.get("filesize") is None:
-        metadata["filesize"] = final_path.stat().st_size
+    # The source size can change when trimming, remuxing or transcoding.
+    metadata["filesize"] = final_path.stat().st_size
 
     logger.info(f"Downloaded {url} -> {final_path}")
     return final_path, metadata
